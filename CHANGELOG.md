@@ -1,3 +1,8 @@
+# v1.7.1
+## Fixes
+- `kerberos`: `Server` has a new `KerberosDisablePAFXFast` field (`kerberos_disable_pafxfast`). `CommandAuthConfigKerberos.GetServerConfig()` sets it and `Server.GetKerberosClientConfig()` applies it, so `DisablePAFXFast` is no longer lost when a config is rebuilt from a `Server`. It is also read from the Command config file, after the `KEYFACTOR_AUTH_KRB_DISABLE_PAFXFAST` env var.
+- `kerberos`: `Server.GetKerberosClientConfig()` no longer logs in to the KDC and discards the error. It only maps and validates the config; the login happens on the first `GetHttpClient()`, `Build()` or `Authenticate()` call.
+
 # v1.5.1
 ## Features
 - Add support for external token source in OAuth2 client config.

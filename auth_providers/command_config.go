@@ -50,6 +50,10 @@ type Server struct {
 	KerberosConfig string `json:"kerberos_config,omitempty" yaml:"kerberos_config,omitempty"` // KerberosConfig is the path to krb5.conf.
 	KerberosCCache string `json:"kerberos_ccache,omitempty" yaml:"kerberos_ccache,omitempty"` // KerberosCCache is the path to the credential cache.
 	KerberosSPN    string `json:"kerberos_spn,omitempty" yaml:"kerberos_spn,omitempty"`       // KerberosSPN is the Service Principal Name.
+
+	// KerberosDisablePAFXFast disables PA-FX-FAST for Active Directory compatibility.
+	// It maps to CommandAuthConfigKerberos.DisablePAFXFast.
+	KerberosDisablePAFXFast bool `json:"kerberos_disable_pafxfast,omitempty" yaml:"kerberos_disable_pafxfast,omitempty"`
 }
 
 // AuthProvider represents the authentication provider configuration.
@@ -231,6 +235,7 @@ func (s *Server) Compare(other *Server) bool {
 		s.KerberosConfig == other.KerberosConfig &&
 		s.KerberosCCache == other.KerberosCCache &&
 		s.KerberosSPN == other.KerberosSPN &&
+		s.KerberosDisablePAFXFast == other.KerberosDisablePAFXFast &&
 		s.ClientTimeout == other.ClientTimeout
 }
 
@@ -347,6 +352,11 @@ func (s *Server) GetOAuthClientConfig() (*CommandConfigOauth, error) {
 }
 
 // GetKerberosClientConfig returns the Kerberos configuration for the client.
+//
+// It only maps and validates the configuration; it does not contact the KDC.
+// The Kerberos login happens on the first GetHttpClient(), Build() or
+// Authenticate() call on the returned config, which reports any login error.
+// The returned config's HttpClient is therefore nil until one of those runs.
 func (s *Server) GetKerberosClientConfig() (*CommandAuthConfigKerberos, error) {
 	configType := s.GetAuthType()
 	if configType != "kerberos" {
@@ -372,7 +382,7 @@ func (s *Server) GetKerberosClientConfig() (*CommandAuthConfigKerberos, error) {
 		WithConfigPath(s.KerberosConfig).
 		WithCCachePath(s.KerberosCCache).
 		WithSPN(s.KerberosSPN).
-		Build()
+		WithDisablePAFXFast(s.KerberosDisablePAFXFast)
 
 	vErr := kerberosConfig.ValidateAuthConfig()
 	if vErr != nil {

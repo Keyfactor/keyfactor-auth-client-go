@@ -384,10 +384,13 @@ func (k *CommandAuthConfigKerberos) ValidateAuthConfig() error {
 		// SPN is optional - spnego.NewClient will auto-generate from host if empty
 	}
 
-	// Load DisablePAFXFast
+	// Load DisablePAFXFast: an explicit true wins, then the env var (if set at
+	// all), then the config file.
 	if !k.DisablePAFXFast {
 		if disable, ok := os.LookupEnv(EnvKeyfactorKrbDisablePAFXFast); ok {
 			k.DisablePAFXFast = disable == "true" || disable == "1"
+		} else if serverConfig != nil && serverConfig.KerberosDisablePAFXFast {
+			k.DisablePAFXFast = true
 		}
 	}
 
@@ -449,6 +452,7 @@ func (k *CommandAuthConfigKerberos) GetServerConfig() *Server {
 	server.KerberosConfig = k.ConfigPath
 	server.KerberosCCache = k.CCachePath
 	server.KerberosSPN = k.SPN
+	server.KerberosDisablePAFXFast = k.DisablePAFXFast
 	return server
 }
 
