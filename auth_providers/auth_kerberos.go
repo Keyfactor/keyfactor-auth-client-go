@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
@@ -97,6 +98,60 @@ type CommandAuthConfigKerberos struct {
 
 	// DisablePAFXFast disables PA-FX-FAST for Active Directory compatibility
 	DisablePAFXFast bool `json:"kerberos_disable_pafxfast,omitempty" yaml:"kerberos_disable_pafxfast,omitempty"`
+
+	// unexported: the SPNEGO transport (and the gokrb5 client inside it) that
+	// GetHttpClient() builds on its first call and reuses after that, and the
+	// inputs it was built from. Guarded by krbMu.
+	krbMu        sync.Mutex
+	krbTransport *spnegoTransport
+	krbBuiltFrom kerberosClientKey
+}
+
+// kerberosClientKey holds every input that the cached Kerberos client and
+// SPNEGO transport were built from. GetHttpClient() builds them again when any
+// of it changes.
+type kerberosClientKey struct {
+	username          string
+	password          string
+	realm             string
+	keytabPath        string
+	configPath        string
+	ccachePath        string
+	spn               string
+	disablePAFXFast   bool
+	commandCACert     string
+	skipVerify        bool
+	httpClientTimeout int
+
+	// ccacheModTime and ccacheSize identify the contents of the ccache file,
+	// so a ccache refreshed on disk (for example by kinit) is loaded again.
+	// Both are zero when CCachePath is empty or the file can't be read.
+	ccacheModTime int64
+	ccacheSize    int64
+}
+
+// clientKey returns the current kerberosClientKey of k.
+func (k *CommandAuthConfigKerberos) clientKey() kerberosClientKey {
+	key := kerberosClientKey{
+		username:          k.Username,
+		password:          k.Password,
+		realm:             k.Realm,
+		keytabPath:        k.KeytabPath,
+		configPath:        k.ConfigPath,
+		ccachePath:        k.CCachePath,
+		spn:               k.SPN,
+		disablePAFXFast:   k.DisablePAFXFast,
+		commandCACert:     k.CommandCACert,
+		skipVerify:        k.SkipVerify,
+		httpClientTimeout: k.HttpClientTimeout,
+	}
+	if k.CCachePath != "" {
+		if fi, err := os.Stat(k.CCachePath); err == nil {
+			key.ccacheModTime = fi.ModTime().UnixNano()
+			key.ccacheSize = fi.Size()
+		}
+	}
+	return key
 }
 
 // NewKerberosAuthenticatorBuilder creates a new instance of CommandAuthConfigKerberos
@@ -176,14 +231,89 @@ func (t *spnegoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req)
 }
 
-// GetHttpClient returns the http client configured with Kerberos/SPNEGO authentication
+// GetHttpClient returns the http client configured with Kerberos/SPNEGO authentication.
+//
+// The first successful call validates the config, builds the gokrb5 client
+// and, for password and keytab credentials, logs in to the KDC (one AS
+// exchange). Later calls reuse that Kerberos client and its transport, so
+// they don't contact the KDC to log in again: gokrb5 renews the TGT itself
+// before it expires, and caches service tickets. Every call returns a new
+// *http.Client that wraps the shared transport, so a caller can change fields
+// such as Timeout on it without affecting other callers.
+//
+// A failed build is not cached; the next call tries again.
+//
+// The cached client is built again (with a new login) only when one of its
+// inputs changes, whether through a With* setter or by setting the field:
+// Username, Password, Realm, KeytabPath, ConfigPath, CCachePath, SPN,
+// DisablePAFXFast, CommandCACert, SkipVerify or HttpClientTimeout. In ccache
+// mode a ccache file that changed on disk is also loaded again. The contents
+// of krb5.conf and of a keytab file are read once, when the client is built.
+// When a password or keytab client is replaced, it is destroyed: that stops
+// its TGT renewal, and http clients returned before the change stop
+// authenticating.
+//
+// GetHttpClient is safe for concurrent use. Changing the config while other
+// goroutines use it is not: the setters and fields are not synchronized.
 func (k *CommandAuthConfigKerberos) GetHttpClient() (*http.Client, error) {
+	k.krbMu.Lock()
+	defer k.krbMu.Unlock()
+
+	// Nothing changed since the cached client was built.
+	if k.krbTransport != nil && k.krbBuiltFrom == k.clientKey() {
+		return &http.Client{Transport: k.krbTransport}, nil
+	}
+
 	// Validate the configuration
 	cErr := k.ValidateAuthConfig()
 	if cErr != nil {
 		return nil, cErr
 	}
 
+	key := k.clientKey()
+	if k.krbTransport != nil {
+		if k.krbBuiltFrom == key {
+			// Validation only filled in values the cached client already uses.
+			return &http.Client{Transport: k.krbTransport}, nil
+		}
+		k.releaseKerberosClient()
+	}
+
+	transport, err := k.newSPNEGOTransport()
+	if err != nil {
+		return nil, err
+	}
+	k.krbTransport = transport
+	k.krbBuiltFrom = key
+	return &http.Client{Transport: transport}, nil
+}
+
+// releaseKerberosClient drops the cached Kerberos client. Callers hold krbMu.
+//
+// A password or keytab client is destroyed first. That stops the TGT renewal
+// goroutine gokrb5 started at login, so a replaced client never logs in to
+// the KDC again, for example with an old password. Such a client is only
+// replaced when the caller changes the config.
+//
+// A ccache client is only dropped. It holds no password or keytab, so it
+// can't make an AS exchange, and it is also replaced when the ccache file
+// changes on disk, which can happen while other goroutines are using it.
+// Destroying it then would break their requests. It is garbage collected once
+// they are done.
+func (k *CommandAuthConfigKerberos) releaseKerberosClient() {
+	if k.krbTransport == nil {
+		return
+	}
+	if k.krbBuiltFrom.ccachePath == "" {
+		k.krbTransport.krbClient.Destroy()
+	}
+	k.krbTransport = nil
+	k.krbBuiltFrom = kerberosClientKey{}
+}
+
+// newSPNEGOTransport builds a gokrb5 client from the validated config, logs it
+// in (except for ccache credentials) and wraps the base transport with SPNEGO.
+func (k *CommandAuthConfigKerberos) newSPNEGOTransport() (*spnegoTransport, error) {
 	// Load krb5.conf
 	cfg, err := config.Load(k.ConfigPath)
 	if err != nil {
@@ -224,6 +354,14 @@ func (k *CommandAuthConfigKerberos) GetHttpClient() (*http.Client, error) {
 		krbClient = client.NewWithPassword(k.Username, k.Realm, k.Password, cfg, settings...)
 	}
 
+	// Build base transport with TLS config. This comes before the login, so a
+	// bad TLS setting fails without a KDC login, and a client that logged in
+	// (and so started a TGT renewal goroutine) is never thrown away.
+	transport, tErr := k.CommandAuthConfig.BuildTransport()
+	if tErr != nil {
+		return nil, tErr
+	}
+
 	// Login to get TGT (not needed for ccache)
 	if k.CCachePath == "" {
 		loginErr := krbClient.Login()
@@ -232,19 +370,11 @@ func (k *CommandAuthConfigKerberos) GetHttpClient() (*http.Client, error) {
 		}
 	}
 
-	// Build base transport with TLS config
-	transport, tErr := k.CommandAuthConfig.BuildTransport()
-	if tErr != nil {
-		return nil, tErr
-	}
-
 	// Wrap transport with SPNEGO authentication
-	return &http.Client{
-		Transport: &spnegoTransport{
-			base:      transport,
-			krbClient: krbClient,
-			spn:       k.SPN,
-		},
+	return &spnegoTransport{
+		base:      transport,
+		krbClient: krbClient,
+		spn:       k.SPN,
 	}, nil
 }
 
@@ -398,13 +528,11 @@ func (k *CommandAuthConfigKerberos) ValidateAuthConfig() error {
 }
 
 // Authenticate authenticates the request using Kerberos/SPNEGO authentication.
+// It uses the same cached Kerberos client as GetHttpClient().
 func (k *CommandAuthConfigKerberos) Authenticate() error {
-	cErr := k.ValidateAuthConfig()
-	if cErr != nil {
-		return cErr
-	}
-
-	// Create Kerberos Client
+	// Create Kerberos Client. Build() calls GetHttpClient(), which validates
+	// the config before it builds a client and reuses the cached one otherwise.
+	// Validating here as well would write the config fields outside krbMu.
 	authy, err := k.Build()
 	if err != nil {
 		return err

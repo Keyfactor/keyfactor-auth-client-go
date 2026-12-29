@@ -2,6 +2,7 @@
 ## Fixes
 - `kerberos`: `Server` has a new `KerberosDisablePAFXFast` field (`kerberos_disable_pafxfast`). `CommandAuthConfigKerberos.GetServerConfig()` sets it and `Server.GetKerberosClientConfig()` applies it, so `DisablePAFXFast` is no longer lost when a config is rebuilt from a `Server`. It is also read from the Command config file, after the `KEYFACTOR_AUTH_KRB_DISABLE_PAFXFAST` env var.
 - `kerberos`: `Server.GetKerberosClientConfig()` no longer logs in to the KDC and discards the error. It only maps and validates the config; the login happens on the first `GetHttpClient()`, `Build()` or `Authenticate()` call.
+- `kerberos`: `CommandAuthConfigKerberos.GetHttpClient()` no longer builds a new gokrb5 client and logs in to the KDC on every call. The first successful call logs in once. Later calls, `Build()` and `Authenticate()` reuse that client and its transport, and gokrb5 renews the TGT. Each call still returns its own `*http.Client`. It is safe for concurrent use, and a failed login is not cached. The client is built again when a Kerberos, TLS or timeout setting changes, or, in ccache mode, when the ccache file changes on disk. Before this, every API request cost a KDC login and left a TGT renewal goroutine behind, and after a password change every request was a failed pre-authentication, which risks an AD account lockout.
 
 # v1.5.1
 ## Features
